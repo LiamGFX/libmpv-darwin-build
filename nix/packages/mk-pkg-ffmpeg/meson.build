@@ -283,6 +283,8 @@ audio_full_options = [
     '--enable-filter=acrossover',
     # video pass-through when the graph also carries [vid1] (hrir_graph.dart)
     '--enable-filter=null',
+    # HRIR's Surround upmix mode (lib/hrir/hrir_graph.dart, UpmixMode.surround).
+    '--enable-filter=surround',
 
     # TODO: `media_kit` checks the presence of the h264 decoder to determine if
     # `ffmpeg` is an audio or video variant, so we disable it for the audio
