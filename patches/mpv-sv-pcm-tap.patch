@@ -5,10 +5,10 @@ Subject: [PATCH] audio/out: add SuperViewer PCM tap for the visualizer
 
 ---
  audio/out/ao.c         |   3 +
- audio/out/sv_pcm_tap.c | 178 +++++++++++++++++++++++++++++++++++++++++
+ audio/out/sv_pcm_tap.c | 214 +++++++++++++++++++++++++++++++++++++++++
  audio/out/sv_pcm_tap.h |  21 +++++
  meson.build            |   1 +
- 4 files changed, 203 insertions(+)
+ 4 files changed, 239 insertions(+)
  create mode 100644 audio/out/sv_pcm_tap.c
  create mode 100644 audio/out/sv_pcm_tap.h
 
@@ -35,10 +35,10 @@ index 4e5e9e3..36f6fce 100644
  static int get_conv_type(struct ao_convert_fmt *fmt)
 diff --git a/audio/out/sv_pcm_tap.c b/audio/out/sv_pcm_tap.c
 new file mode 100644
-index 0000000..9a79bf7
+index 0000000..830bc75
 --- /dev/null
 +++ b/audio/out/sv_pcm_tap.c
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,214 @@
 +/*
 + * SuperViewer PCM tap: a copy of the post-filter audio that the audio
 + * output is about to play, for SuperViewer's visualizer (projectM).
@@ -52,6 +52,14 @@ index 0000000..9a79bf7
 + * stereo, which is all projectM takes). A monotonic frame counter lets
 + * the reader take every frame exactly once, with no overlap, by keeping
 + * its own cursor.
++ *
++ * One audio output owns the tap at a time. The app can have two players
++ * sounding at once (music plus a Live TV guide preview or a docked video),
++ * each with its own audio thread; chunks from both in one ring would be a
++ * chopped mix of the two, and differing sample rates would reset the frame
++ * counter on every chunk. The first output to write is the owner; another
++ * takes over only after the owner has been quiet for about half a second
++ * (see sv_pcm_tap_write).
 + *
 + * The two reader functions are exported from libmpv (SV_PCM_TAP_EXPORT) so the
 + * app's native visualizer can call them directly in-process; they are
@@ -83,12 +91,13 @@ index 0000000..9a79bf7
 +#endif
 +
 +#define RING_FRAMES 65536        // power of two; ~1.4 s at 48 kHz
-+#define SCRATCH_FRAMES 16384     // largest chunk taken in one write
 +
 +// A tiny spinlock instead of mpv's own lock helpers: those changed
 +// between mpv versions (pthread wrappers before 0.37, mp_mutex after), and
 +// this file must build on both. The writer only ever *tries* the lock; the
-+// reader holds it for one short copy.
++// reader holds it for one short copy. Everything below "enabled" is touched
++// only with the lock held: there can be more than one writer (one audio
++// thread per player).
 +// Uses the GCC/clang __atomic builtins rather than <stdatomic.h>: mpv 0.36's
 +// osdep/atomic.h (pulled in via ao.h) defines its own atomic_* typedefs when
 +// mpv's build did not detect stdatomic, and those clash with the real header
@@ -103,7 +112,7 @@ index 0000000..9a79bf7
 +static void lock_wait(void)
 +{
 +    while (!lock_try())
-+        ;   // the writer holds it only for one chunk copy
++        ;   // a writer holds it only while it folds one chunk into the ring
 +}
 +
 +static void lock_release(void)
@@ -112,9 +121,15 @@ index 0000000..9a79bf7
 +}
 +static int enabled;             // 0/1, accessed only via __atomic builtins
 +static float ring[RING_FRAMES * 2];
-+static float scratch[SCRATCH_FRAMES * 2];
 +static uint64_t total;           // frames ever written (monotonic)
 +static int rate;
++// The audio output whose sound is in the ring (compared, never dereferenced,
++// so a pointer to an output that has since been freed is harmless).
++static const struct ao *owner;
++// Frames other outputs offered since the owner last wrote. Counting frames
++// instead of reading a clock keeps this file free of mpv's time helpers,
++// which differ between the mpv versions it must build on.
++static int64_t ignored;
 +
 +// One sample of any PCM format as float in [-1, 1].
 +static float sample_at(int fmt, void **data, bool planar, int ch, int chans,
@@ -143,12 +158,40 @@ index 0000000..9a79bf7
 +    int chans = ao->channels.num;
 +    if (chans <= 0)
 +        return;
-+    int n = num_samples < SCRATCH_FRAMES ? num_samples : SCRATCH_FRAMES;
++    int n = num_samples < RING_FRAMES ? num_samples : RING_FRAMES;
 +    bool planar = af_fmt_is_planar(ao->format);
 +
-+    // Fold to stereo: mono goes to both sides; for more channels, even
-+    // channels go left and odd go right (FL/FR, then C/LFE, SL/SR...),
-+    // averaged. Good enough for a visualizer, cheap on the audio thread.
++    // Never wait on the audio thread: drop this chunk if the reader (or
++    // another player's audio thread) holds the lock.
++    if (!lock_try())
++        return;
++
++    // One owner at a time (see the top of the file). A chunk from another
++    // output is ignored and counted; once those add up to half a second of
++    // that output's audio with nothing from the owner in between, the owner
++    // has stopped or closed and the other output takes over.
++    if (owner != ao) {
++        if (owner) {
++            ignored += n;
++            if (ignored < ao->samplerate / 2) {
++                lock_release();
++                return;
++            }
++        }
++        owner = ao;
++    }
++    ignored = 0;
++
++    if (rate != ao->samplerate) {
++        rate = ao->samplerate;
++        total = 0;   // new rate: older frames would be read at the wrong speed
++    }
++
++    // Fold to stereo straight into the ring (no shared scratch buffer, which
++    // two audio threads could write at once): mono goes to both sides; for
++    // more channels, even channels go left and odd go right (FL/FR, then
++    // C/LFE, SL/SR...), averaged. Good enough for a visualizer, cheap on the
++    // audio thread.
 +    for (int i = 0; i < n; i++) {
 +        float l = 0, r = 0;
 +        int nl = 0, nr = 0;
@@ -159,22 +202,9 @@ index 0000000..9a79bf7
 +            if (chans == 1 || c % 2 == 0) { l += s; nl++; }
 +            if (chans == 1 || c % 2 == 1) { r += s; nr++; }
 +        }
-+        scratch[i * 2] = nl ? l / nl : 0;
-+        scratch[i * 2 + 1] = nr ? r / nr : 0;
-+    }
-+
-+    // Never wait on the audio thread: drop this chunk if the reader holds
-+    // the lock (it holds it only for one copy).
-+    if (!lock_try())
-+        return;
-+    if (rate != ao->samplerate) {
-+        rate = ao->samplerate;
-+        total = 0;   // new rate: older frames would be read at the wrong speed
-+    }
-+    for (int i = 0; i < n; i++) {
 +        size_t at = (size_t)((total + i) & (RING_FRAMES - 1)) * 2;
-+        ring[at] = scratch[i * 2];
-+        ring[at + 1] = scratch[i * 2 + 1];
++        ring[at] = nl ? l / nl : 0;
++        ring[at + 1] = nr ? r / nr : 0;
 +    }
 +    total += n;
 +    lock_release();
@@ -183,6 +213,12 @@ index 0000000..9a79bf7
 +// Turn the tap on or off. Off costs the audio thread one atomic load.
 +SV_PCM_TAP_EXPORT void sv_pcm_tap_enable(int on)
 +{
++    // A fresh start has no owner, so the first output to sound takes the tap
++    // at once instead of waiting out an owner left from the last time.
++    lock_wait();
++    owner = NULL;
++    ignored = 0;
++    lock_release();
 +    __atomic_store_n(&enabled, on != 0, __ATOMIC_SEQ_CST);
 +}
 +
