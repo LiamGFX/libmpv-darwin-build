@@ -139,7 +139,16 @@ func getPlatformAndVariant(usingVtoolFor binaryPath: String, architectures: [Str
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     let output = String(data: data, encoding: .utf8) ?? ""
 
-    if output.contains("IOSSIMULATOR")
+    // tvOS (SuperViewer): checked first. LC_BUILD_VERSION shows "platform TVOS"
+    // or "TVOSSIMULATOR"; without this the xcframework slices were labelled
+    // "unknown" and Xcode/CocoaPods couldn't pick them for tvOS.
+    if output.contains("TVOSSIMULATOR")
+      || (output.contains("LC_VERSION_MIN_TVOS") && architecture == "x86_64")
+    {
+      return ("tvos", "simulator")
+    } else if output.contains("TVOS") {
+      return ("tvos", nil)
+    } else if output.contains("IOSSIMULATOR")
       || (output.contains("LC_VERSION_MIN_IPHONEOS") && architecture == "x86_64")
     {
       return ("ios", "simulator")
