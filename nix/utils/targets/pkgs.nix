@@ -15,6 +15,19 @@ in
     os = oses.iossimulator;
     arch = archs.amd64;
   }
+  # tvOS (SuperViewer): same slices as iOS.
+  {
+    os = oses.tvos;
+    arch = archs.arm64;
+  }
+  {
+    os = oses.tvossimulator;
+    arch = archs.arm64;
+  }
+  {
+    os = oses.tvossimulator;
+    arch = archs.amd64;
+  }
   {
     os = oses.macos;
     arch = archs.arm64;

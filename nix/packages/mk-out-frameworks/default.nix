@@ -80,7 +80,10 @@ pkgs.stdenvNoCC.mkDerivation {
     if [ ${os} == ${oses.macos} ]; then
       export INFO_PLIST_PATH=${./macos/Info.plist}
       ${buildMacOSScript}
-    elif [ ${os} == ${oses.ios} ] || [ ${os} == ${oses.iossimulator} ]; then
+    # tvOS (SuperViewer) uses the iOS script and Info.plist: tvOS frameworks have
+    # the same flat layout, and the platform comes from the binary, not the plist.
+    elif [ ${os} == ${oses.ios} ] || [ ${os} == ${oses.iossimulator} ] \
+      || [ ${os} == ${oses.tvos} ] || [ ${os} == ${oses.tvossimulator} ]; then
       export INFO_PLIST_PATH=${./ios/Info.plist}
       ${buildIOSScript}
     else

@@ -272,7 +272,9 @@ pkgs.stdenvNoCC.mkDerivation {
       if [ "${variant}" == "${variants.video}" ]; then
         OPTIONS+=("''${MACOS_VIDEO_OPTIONS[@]}")
       fi
-    elif [ "${os}" == "${oses.ios}" ]; then
+    # tvOS (SuperViewer): same as iOS (AudioUnit, OpenGL ES interop and
+    # AVSampleBufferDisplayLayer all exist on tvOS). Simulators get neither, as before.
+    elif [ "${os}" == "${oses.ios}" ] || [ "${os}" == "${oses.tvos}" ]; then
       OPTIONS+=("''${IOS_OPTIONS[@]}")
       if [ "${variant}" == "${variants.video}" ]; then
         OPTIONS+=("''${IOS_VIDEO_OPTIONS[@]}")
