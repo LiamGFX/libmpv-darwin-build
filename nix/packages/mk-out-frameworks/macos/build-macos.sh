@@ -64,6 +64,10 @@ find ${DEPS} -name "*.dylib" -type f | while read DYLIB; do
         cut -d " " -f11 |
         tail -n +2 |
         grep "@rpath" |
+        # Swift runtime libraries (mpv's Swift build, SuperViewer sv9) come from
+        # the system (/usr/lib/swift, an rpath mpv adds), not from a framework
+        # of ours; renaming them would point at a framework that isn't there.
+        grep -v "/libswift" |
         while read DEP; do
             DEP_NAME=$(basename $DEP .dylib | sed 's/\.[0-9]*$//' | sed 's/^lib//')
             DEP_NAME="$(tr '[:lower:]' '[:upper:]' <<<${DEP_NAME:0:1})${DEP_NAME:1}"

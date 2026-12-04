@@ -12,6 +12,7 @@ let
 
   variants = import ../../utils/constants/variants.nix;
   oses = import ../../utils/constants/oses.nix;
+  archs = import ../../utils/constants/archs.nix;
   callPackage = pkgs.lib.callPackageWith {
     inherit
       pkgs
@@ -23,6 +24,16 @@ let
   nativeFile = callPackage ../../utils/native-file/default.nix { };
   crossFile = callPackage ../../utils/cross-file/default.nix { };
   xctoolchainLipo = callPackage ../../utils/xctoolchain/lipo.nix { };
+  # macOS only: mpv 0.41's Cocoa code needs its Swift build (see the swift
+  # options below). Not for iOS: swiftc.nix's setup hook points SDKROOT at
+  # the macOS SDK.
+  xctoolchainSwiftc = callPackage ../../utils/xctoolchain/swiftc.nix { };
+  xctoolchainXcrun = callPackage ../../utils/xctoolchain/xcrun.nix { };
+  # Swift compiles for one architecture per pass, like the C side (the
+  # universal build lipos the two); 10.15 is the oldest macOS mpv's Swift
+  # build allows (meson.build) and the oldest Flutter supports.
+  swiftTarget =
+    if arch == archs.arm64 then "arm64-apple-macos10.15" else "x86_64-apple-macos10.15";
   ffmpeg = callPackage ../mk-pkg-ffmpeg/default.nix { };
   uchardet = callPackage ../mk-pkg-uchardet/default.nix { };
   libass = callPackage ../mk-pkg-libass/default.nix { };
@@ -34,6 +45,10 @@ let
     pkgs.pkg-config
     pkgs.python3
     xctoolchainLipo
+  ]
+  ++ pkgs.lib.optionals (os == oses.macos) [
+    xctoolchainSwiftc
+    xctoolchainXcrun
   ];
 
   pname = import ../../utils/name/package.nix name;
@@ -215,6 +230,13 @@ pkgs.stdenvNoCC.mkDerivation {
 
       `# video output features`
       -Dcocoa=enabled `# Cocoa` `# BUG: required in audio mode since v0.36.0`
+
+      `# The Cocoa code needs the Swift build since mpv 0.41 (clipboard-mac.m and`
+      `# app_bridge.m include the generated swift.h). The xcrun stand-in answers`
+      `# the questions of meson; the module cache goes in the temp dir of the`
+      `# build (the sandbox has no writable home).`
+      -Dswift-build=enabled `# macOS Swift build tools`
+      "-Dswift-flags=-target ${swiftTarget} -module-cache-path $TMPDIR/swift-module-cache"
     )
 
     MACOS_VIDEO_OPTIONS=(
