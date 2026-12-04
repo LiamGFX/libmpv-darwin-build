@@ -20,6 +20,10 @@ options.add_cmake_defines({
     'USE_STATIC_MBEDTLS_LIBRARY': false,
     'USE_SHARED_MBEDTLS_LIBRARY': true,
     'LINK_WITH_PTHREAD': true,
+    # SuperViewer: skip mbedtls' sample programs and tests. We only ship the
+    # libraries, and the programs call fork(), which tvOS doesn't have.
+    'ENABLE_PROGRAMS': false,
+    'ENABLE_TESTING': false,
 })
 
 mbedtls = cmake.subproject('mbedtls',
