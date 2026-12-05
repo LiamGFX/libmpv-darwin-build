@@ -72,7 +72,7 @@ new file mode 100644
 index 0000000..0f3a176
 --- /dev/null
 +++ b/video/out/vo_avsbuf.m
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,771 @@
 +/*
 + * avsbuf video output: shows frames on an AVSampleBufferDisplayLayer
 + * (iOS / tvOS), written for SuperViewer.
@@ -96,7 +96,12 @@ index 0000000..0f3a176
 + * - Recovery: iOS can revoke the layer's decoder resources (e.g. in the
 + *   background). A failed layer that reports requiresFlushToResumeDecoding is
 + *   flushed, on that notification and when the app becomes active; frames are
-+ *   not enqueued while it is failed.
++ *   not enqueued while it is failed. The notifications only raise a flag;
++ *   the flush itself runs on the VO thread. [layer flush] posts the same
++ *   notification synchronously on the flushing thread, so flushing inside the
++ *   callback re-entered it under its own lock (Apple TV, Dec 5: watchdog
++ *   kills 0x8BADF00D, a self-deadlock and a VO-thread/notification-thread
++ *   lock-order deadlock that then blocked the main thread in mpv calls).
 + * - Subtitles / OSD: drawn by mpv into a BGRA image and shown on a sublayer,
 + *   only when the OSD actually changed; video frames are never re-rendered.
 + * - Software-decoded frames (NV12 / P010) are copied into IOSurface-backed
@@ -159,7 +164,7 @@ index 0000000..0f3a176
 +}
 +@end
 +
-+static void recover_layer(struct vo *vo);
++static void request_recover(struct vo *vo);
 +static void update_layer_size(struct vo *vo, CGRect bounds, CGFloat scale);
 +
 +@implementation AVSBufObserver
@@ -187,9 +192,11 @@ index 0000000..0f3a176
 +}
 +- (void)recover:(NSNotification *)note
 +{
++    // Only flag it: this may run inside [layer flush] on any thread (see the
++    // design notes), so no layer lock and no flush here.
 +    pthread_mutex_lock(&lock);
 +    if (vo)
-+        recover_layer(vo);
++        request_recover(vo);
 +    pthread_mutex_unlock(&lock);
 +}
 +- (void)detach
@@ -232,10 +239,22 @@ index 0000000..0f3a176
 +    struct mp_osd_res osd_res;
 +    bool osd_visible;
 +    double last_pts;                    // video pts of the last frame, for OSD timing
++
++    // Set by the layer/app notifications, cleared by the VO thread, which
++    // then checks the layer and flushes it if needed (recover_layer).
++    _Atomic bool recover_pending;
 +};
 +
-+// Flush a layer that failed only because its decoder resources were revoked;
-+// any other failure is permanent and only logged.
++// Any thread (notifications): ask the VO thread to check the layer.
++static void request_recover(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    atomic_store(&p->recover_pending, true);
++    vo_wakeup(vo);
++}
++
++// VO thread only. Flush a layer that failed only because its decoder
++// resources were revoked; any other failure is permanent and only logged.
 +static void recover_layer(struct vo *vo)
 +{
 +    struct priv *p = vo->priv;
@@ -253,9 +272,11 @@ index 0000000..0f3a176
 +        MP_VERBOSE(vo, "flushing display layer to resume decoding\n");
 +        [layer flush];
 +    }
-+    // The flush emptied the layer; draw the current frame again.
-+    // (Called off the VO thread, so use the thread-safe request.)
-+    vo_redraw(vo);
++    // The flush emptied the layer; draw the current frame again (paused
++    // too). The flush posted the notification again, setting the flag: the
++    // next check finds the layer healthy and does nothing.
++    MP_INFO(vo, "display layer recovered\n");
++    vo->want_redraw = true;
 +}
 +
 +static void update_layer_size(struct vo *vo, CGRect bounds, CGFloat scale)
@@ -752,9 +773,13 @@ index 0000000..0f3a176
 +static int control(struct vo *vo, uint32_t request, void *data)
 +{
 +    switch (request) {
-+    case VOCTRL_CHECK_EVENTS:
++    case VOCTRL_CHECK_EVENTS: {
 +        check_resize(vo);
++        struct priv *p = vo->priv;
++        if (atomic_exchange(&p->recover_pending, false))
++            recover_layer(vo);
 +        return VO_TRUE;
++    }
 +    case VOCTRL_RESET: {
 +        // Seek: drop frames queued for the old position.
 +        struct priv *p = vo->priv;
