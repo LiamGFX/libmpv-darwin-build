@@ -18,7 +18,7 @@ index fb10be5..d2e6042 100644
 +# iOS/tvOS, so this turns itself off for macOS builds.
 +avsbuf_opt = get_option('avsbuf').require(darwin)
 +avsbuf = dependency('appleframeworks',
-+                    modules: ['Foundation', 'UIKit', 'QuartzCore', 'AVFoundation',
++                    modules: ['Foundation', 'UIKit', 'QuartzCore', 'AVFoundation', 'AVKit',
 +                              'CoreMedia', 'CoreVideo', 'VideoToolbox'],
 +                    required: avsbuf_opt)
 +features += {'avsbuf': avsbuf.found()}
@@ -72,7 +72,7 @@ new file mode 100644
 index 0000000..0f3a176
 --- /dev/null
 +++ b/video/out/vo_avsbuf.m
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,954 @@
 +/*
 + * avsbuf video output: shows frames on an AVSampleBufferDisplayLayer
 + * (iOS / tvOS), written for SuperViewer.
@@ -93,6 +93,28 @@ index 0000000..0f3a176
 + *   controlTimebase). mpv's vo_frame.pts is converted by its distance from
 + *   "now", so no assumption is made about mpv's timer offset. Same approach as
 + *   VLC's VLCSampleBufferDisplay.m (LGPL-2.1+).
++ * - Queue lead: the layer shows a sample on the refresh its stamp asks for
++ *   only when it has it about three refreshes ahead, and a refresh late
++ *   otherwise (measured on Apple TV 4K by Plezy, its #3073). mpv's default
++ *   hands frames 50 ms ahead, 1.2 refreshes at 24 Hz, so 24 fps films were
++ *   shown late and unevenly. Frames are queued QUEUE_LEAD_NS ahead
++ *   (vo_set_queue_params, as vo_vdpau does); on pause the frames queued
++ *   ahead are dropped so the picture stops where the sound does.
++ * - Subtitles / OSD timing: the OSD image is drawn a queue lead before its
++ *   frame shows, so it is put on the sublayer at its frame's display time
++ *   (dispatch_after on main), not at once. A seek or pause bumps a
++ *   generation so an update still waiting for an old position is dropped.
++ * - Colour tags: FFmpeg leaves unspecified colour tags off VideoToolbox
++ *   buffers, and Core Animation decodes an untagged buffer as BT.601, so an
++ *   untagged HD file showed other hues than mpv elsewhere. Each missing
++ *   matrix, primaries and transfer tag is set from mpv's own choice (the
++ *   values upload_sw already sets for software frames).
++ * - Match Content (tvOS 17): when the user turned it on, the TV is asked for
++ *   the film's dynamic range and frame rate from the first frame's format
++ *   description and frame duration, as AVPlayerViewController does for
++ *   AVPlayer. The mode is put back a moment after the VO closes, unless
++ *   another player (this VO or the app's AVPlayer engine) took it over
++ *   since: whoever sets criteria posts SVDisplayCriteriaSetNotification.
 + * - Recovery: iOS can revoke the layer's decoder resources (e.g. in the
 + *   background). A failed layer that reports requiresFlushToResumeDecoding is
 + *   flushed, on that notification and when the app becomes active; frames are
@@ -133,6 +155,7 @@ index 0000000..0f3a176
 + */
 +
 +#import <AVFoundation/AVFoundation.h>
++#import <AVKit/AVKit.h> // AVDisplayManager (Match Content, tvOS)
 +#import <CoreMedia/CoreMedia.h>
 +#import <CoreVideo/CoreVideo.h>
 +#import <QuartzCore/QuartzCore.h>
@@ -161,8 +184,23 @@ index 0000000..0f3a176
 +@public
 +    pthread_mutex_t lock;
 +    struct vo *vo;
++    // Bumped (VO thread) on seek and pause; a delayed OSD update made for an
++    // older generation is dropped (main thread). __atomic builtins.
++    int osd_gen;
++    // Main thread only: this VO set the TV's display criteria and nobody
++    // has set others since.
++    bool owns_criteria;
 +}
 +@end
++
++// Shared with the app's AVPlayer engine (sv_avplayer), by name: posted on
++// the main thread by whoever sets the TV's display criteria, object = the
++// setter, so the others know the mode is no longer theirs to put back.
++static NSString *const SVDisplayCriteriaSetNotification = @"SVDisplayCriteriaSet";
++
++// Frames are handed to the layer this far ahead of their display time:
++// max(128 ms, 4 refreshes at 24 Hz). See the design notes.
++#define QUEUE_LEAD_NS 167000000LL
 +
 +static void request_recover(struct vo *vo);
 +static void update_layer_size(struct vo *vo, CGRect bounds, CGFloat scale);
@@ -198,6 +236,11 @@ index 0000000..0f3a176
 +    if (vo)
 +        request_recover(vo);
 +    pthread_mutex_unlock(&lock);
++}
++- (void)criteriaSet:(NSNotification *)note
++{
++    if (note.object != self)
++        owns_criteria = false;
 +}
 +- (void)detach
 +{
@@ -243,6 +286,9 @@ index 0000000..0f3a176
 +    // Set by the layer/app notifications, cleared by the VO thread, which
 +    // then checks the layer and flushes it if needed (recover_layer).
 +    _Atomic bool recover_pending;
++
++    // Match Content asked for since the last reconfig (VO thread).
++    bool criteria_tried;
 +};
 +
 +// Any thread (notifications): ask the VO thread to check the layer.
@@ -319,6 +365,7 @@ index 0000000..0f3a176
 +    p->observer = [[AVSBufObserver alloc] initWithVO:vo];
 +    p->osd_cache = mp_draw_sub_alloc(p, vo->global);
 +    p->last_pts = MP_NOPTS_VALUE;
++    vo_set_queue_params(vo, QUEUE_LEAD_NS, 1);
 +
 +    // Offer a VideoToolbox device so the decoder hands us CVPixelBuffers
 +    // directly (like vo_mediacodec_embed does for MediaCodec). Without it
@@ -347,6 +394,8 @@ index 0000000..0f3a176
 +                   name:AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChangeNotification
 +                 object:layer];
 +    }
++    [nc addObserver:observer selector:@selector(criteriaSet:)
++               name:SVDisplayCriteriaSetNotification object:nil];
 +    // The block keeps its own references (retained here, released inside),
 +    // since uninit may run before it.
 +    [layer retain]; [osd retain]; [observer retain];
@@ -384,6 +433,7 @@ index 0000000..0f3a176
 +    struct priv *p = vo->priv;
 +    p->params = *params;
 +    release_fmt_desc(p);
++    p->criteria_tried = false;
 +    check_resize(vo);
 +    return 0;
 +}
@@ -469,6 +519,79 @@ index 0000000..0f3a176
 +                              data, kCVAttachmentMode_ShouldPropagate);
 +        CFRelease(data);
 +    }
++}
++
++static bool has_attachment(CVBufferRef buf, CFStringRef key)
++{
++    if (@available(iOS 15.0, tvOS 15.0, *)) {
++        CFTypeRef v = CVBufferCopyAttachment(buf, key, NULL);
++        if (v)
++            CFRelease(v);
++        return v != NULL;
++    }
++    return CVBufferGetAttachment(buf, key, NULL) != NULL;
++}
++
++// VideoToolbox buffers: set each colour tag the decoder left off (see the
++// design notes). Tags the stream does have are left as they are.
++static void attach_missing_color(struct vo *vo, CVPixelBufferRef buf)
++{
++    struct priv *p = vo->priv;
++    if (!has_attachment(buf, kCVImageBufferYCbCrMatrixKey))
++        CVBufferSetAttachment(buf, kCVImageBufferYCbCrMatrixKey,
++                              cv_matrix(p->params.repr.sys), kCVAttachmentMode_ShouldPropagate);
++    if (!has_attachment(buf, kCVImageBufferColorPrimariesKey))
++        CVBufferSetAttachment(buf, kCVImageBufferColorPrimariesKey,
++                              cv_primaries(p->params.color.primaries), kCVAttachmentMode_ShouldPropagate);
++    if (!has_attachment(buf, kCVImageBufferTransferFunctionKey))
++        CVBufferSetAttachment(buf, kCVImageBufferTransferFunctionKey,
++                              cv_transfer(p->params.color.transfer), kCVAttachmentMode_ShouldPropagate);
++}
++
++#if TARGET_OS_TV
++static AVDisplayManager *display_manager(void)
++{
++    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
++        if ([scene isKindOfClass:[UIWindowScene class]]) {
++            UIWindow *w = ((UIWindowScene *)scene).windows.firstObject;
++            if (w)
++                return w.avDisplayManager;
++        }
++    }
++    return nil;
++}
++#endif
++
++// Match Content (see the design notes): once per reconfig, from the first
++// frame with a known duration. VO thread; the work runs on main.
++static void match_display(struct vo *vo, struct vo_frame *frame)
++{
++    struct priv *p = vo->priv;
++    if (p->criteria_tried || !p->fmt_desc || frame->duration <= 0)
++        return;
++    p->criteria_tried = true;
++#if TARGET_OS_TV
++    if (@available(tvOS 17.0, *)) {
++        float fps = (float)(1e9 / frame->duration);
++        CMVideoFormatDescriptionRef desc = (CMVideoFormatDescriptionRef)CFRetain(p->fmt_desc);
++        AVSBufObserver *observer = [p->observer retain];
++        dispatch_async(dispatch_get_main_queue(), ^{
++            AVDisplayManager *manager = display_manager();
++            if (manager && manager.displayCriteriaMatchingEnabled) {
++                AVDisplayCriteria *criteria =
++                    [[AVDisplayCriteria alloc] initWithRefreshRate:fps formatDescription:desc];
++                manager.preferredDisplayCriteria = criteria;
++                [criteria release];
++                [[NSNotificationCenter defaultCenter]
++                    postNotificationName:SVDisplayCriteriaSetNotification object:observer];
++                observer->owns_criteria = true;
++            }
++            CFRelease(desc);
++            [observer release];
++        });
++        MP_VERBOSE(vo, "Match Content: asked for %.3f fps\n", fps);
++    }
++#endif
 +}
 +
 +// Copy a software frame into a pooled IOSurface pixel buffer (+1 returned).
@@ -665,7 +788,7 @@ index 0000000..0f3a176
 +
 +// Render the OSD / subtitles into a BGRA image and hand it to the OSD sublayer,
 +// but only when something changed (osd_render's change_id or the size).
-+static void update_osd(struct vo *vo, double video_pts)
++static void update_osd(struct vo *vo, double video_pts, int64_t show_ns)
 +{
 +    struct priv *p = vo->priv;
 +    if (vo->dwidth <= 0 || vo->dheight <= 0)
@@ -716,15 +839,36 @@ index 0000000..0f3a176
 +        return;
 +    p->osd_visible = visible;
 +    CALayer *osd = p->osd_layer;
-+    dispatch_async(dispatch_get_main_queue(), ^{
-+        [CATransaction begin];
-+        [CATransaction setDisableActions:YES]; // no fade between subtitle lines
-+        osd.frame = osd.superlayer.bounds;
-+        osd.contents = (__bridge id)cg;
-+        [CATransaction commit];
++    AVSBufObserver *observer = [p->observer retain];
++    int gen = __atomic_load_n(&observer->osd_gen, __ATOMIC_ACQUIRE);
++    void (^show)(void) = ^{
++        // A seek or pause since: this image belongs to the old position.
++        if (__atomic_load_n(&observer->osd_gen, __ATOMIC_ACQUIRE) == gen) {
++            [CATransaction begin];
++            [CATransaction setDisableActions:YES]; // no fade between subtitle lines
++            osd.frame = osd.superlayer.bounds;
++            osd.contents = (__bridge id)cg;
++            [CATransaction commit];
++        }
 +        if (cg)
 +            CGImageRelease(cg);
-+    });
++        [observer release];
++    };
++    // With its frame, a queue lead from now (see the design notes).
++    int64_t wait = show_ns > 0 ? show_ns - mp_time_ns() : 0;
++    if (wait > 0)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), dispatch_get_main_queue(), show);
++    else
++        dispatch_async(dispatch_get_main_queue(), show);
++}
++
++// VO thread: drop delayed OSD updates and make the next one redraw.
++static void reset_osd(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    __atomic_add_fetch(&p->observer->osd_gen, 1, __ATOMIC_RELEASE);
++    p->osd_change_id = -1;
++    p->osd_visible = true; // so an empty OSD is sent too
 +}
 +
 +static bool draw_frame(struct vo *vo, struct vo_frame *frame)
@@ -745,6 +889,7 @@ index 0000000..0f3a176
 +        if (img->imgfmt == IMGFMT_VIDEOTOOLBOX) {
 +            buf = (CVPixelBufferRef)img->planes[3];
 +            CVPixelBufferRetain(buf);
++            attach_missing_color(vo, buf);
 +        } else {
 +            buf = upload_sw(vo, img);
 +        }
@@ -755,12 +900,16 @@ index 0000000..0f3a176
 +        }
 +        if (buf) {
 +            attach_common(vo, buf, rotated && p->params.rotate % 180);
-+            enqueue(vo, buf, frame->pts, frame->redraw || frame->still || !frame->pts);
++            bool now = frame->redraw || frame->still || !frame->pts;
++            enqueue(vo, buf, frame->pts, now);
 +            CVPixelBufferRelease(buf);
++            if (!now)
++                match_display(vo, frame);
 +        }
 +    }
 +
-+    update_osd(vo, p->last_pts);
++    bool now = !img || frame->redraw || frame->still || !frame->pts;
++    update_osd(vo, p->last_pts, now ? 0 : frame->pts);
 +    }
 +    return true;
 +}
@@ -786,6 +935,18 @@ index 0000000..0f3a176
 +        @synchronized(p->layer) {
 +            [p->layer flush];
 +        }
++        reset_osd(vo);
++        return VO_TRUE;
++    }
++    case VOCTRL_PAUSE: {
++        // Frames are queued a lead ahead: drop them so the picture stops
++        // where the sound does, then show the current frame again.
++        struct priv *p = vo->priv;
++        @synchronized(p->layer) {
++            [p->layer flush];
++        }
++        reset_osd(vo);
++        vo->want_redraw = true;
 +        return VO_TRUE;
 +    }
 +    case VOCTRL_SET_PANSCAN:
@@ -801,7 +962,17 @@ index 0000000..0f3a176
 +    struct priv *p = vo->priv;
 +    // From here on no main-thread callback reaches this VO.
 +    [p->observer detach];
-+    [[NSNotificationCenter defaultCenter] removeObserver:p->observer];
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++#if TARGET_OS_TV
++    // Keep hearing SVDisplayCriteriaSet until the delayed mode reset below
++    // has run, so a player that sets its own mode meanwhile isn't undone.
++    [nc removeObserver:p->observer name:UIApplicationDidBecomeActiveNotification object:nil];
++    [nc removeObserver:p->observer
++                  name:AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChangeNotification
++                object:nil];
++#else
++    [nc removeObserver:p->observer];
++#endif
 +    release_fmt_desc(p);
 +    if (p->pool)
 +        CVPixelBufferPoolRelease(p->pool);
@@ -820,6 +991,18 @@ index 0000000..0f3a176
 +    AVSampleBufferDisplayLayer *layer = p->layer;
 +    CALayer *osd = p->osd_layer;
 +    AVSBufObserver *observer = p->observer;
++#if TARGET_OS_TV
++    // Match Content: put the TV's mode back a moment later, unless another
++    // player (the next episode's) has set its own by then. The delay keeps
++    // the mode between episodes.
++    [observer retain];
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++        if (observer->owns_criteria)
++            display_manager().preferredDisplayCriteria = nil;
++        [[NSNotificationCenter defaultCenter] removeObserver:observer];
++        [observer release];
++    });
++#endif
 +    dispatch_async(dispatch_get_main_queue(), ^{
 +        [layer removeObserver:observer forKeyPath:@"bounds"];
 +        [osd removeFromSuperlayer];
