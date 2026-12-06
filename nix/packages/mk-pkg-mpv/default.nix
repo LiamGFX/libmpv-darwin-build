@@ -68,6 +68,8 @@ let
     patch -p1 <${../../../patches/mpv-sv-pcm-tap.patch}
     # SuperViewer: AVSampleBufferDisplayLayer video output (PiP, background).
     patch -p1 <${../../../patches/mpv-sv-avsbuf.patch}
+    # SuperViewer: the AVFoundation audio output on iOS/tvOS (HAL guards).
+    patch -p1 <${../../../patches/mpv-sv-ios-avfoundation.patch}
     # The audio-only variant (and its mpv-remove-libass.patch) was dropped
     # with the move to mpv 0.41.0; see patches/README.md.
     cd -

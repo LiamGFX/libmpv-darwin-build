@@ -1,0 +1,194 @@
+SuperViewer: mpv AVFoundation audio output on iOS and tvOS
+
+mpv 0.41 guards CoreAudio HAL code (AudioDeviceID, AudioObject properties,
+CoreAudio/HostTime.h) with HAVE_COREAUDIO || HAVE_AVFOUNDATION, so building
+the AVFoundation output for iOS or tvOS fails ("unknown type name
+AudioDeviceID"). This limits the HAL parts to macOS (SV_CA_HAL), gives
+iOS/tvOS an empty device list, skips the macOS-only output device UID, and
+builds osdep/utils-mac.c (cfstr_get_cstr) for them. Written from mpv's
+source; Plezy's mpv-build has a similar fix (not copied, GPL).
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 09f3ef0..667d8a3 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -250,7 +250,10 @@ static int init(struct ao *ao)
+     }
+ 
+     if (ao->device && ao->device[0]) {
++#if TARGET_OS_OSX
++        // SuperViewer: audioOutputDeviceUniqueID exists on macOS only.
+         [p->renderer setAudioOutputDeviceUniqueID:(NSString*)cfstr_from_cstr(ao->device)];
++#endif
+     }
+ 
+     [p->synchronizer addRenderer:p->renderer];
+diff --git a/audio/out/ao_coreaudio_chmap.c b/audio/out/ao_coreaudio_chmap.c
+index 2c6131f..53a3d73 100644
+--- a/audio/out/ao_coreaudio_chmap.c
++++ b/audio/out/ao_coreaudio_chmap.c
+@@ -342,6 +342,11 @@ AudioChannelLayout *ca_get_acl(struct ao *ao, size_t *out_layout_size)
+ #define CHMAP(n, ...) &(struct mp_chmap) MP_CONCAT(MP_CHMAP, n) (__VA_ARGS__)
+ 
+ // Replace each channel in a with b (a->num == b->num)
++#endif
++
++// SuperViewer: from here on, turning a device's layouts into mpv's channel
++// maps, which only the HAL device queries below use; they need the macOS HAL.
++#if SV_CA_HAL
+ static void replace_submap(struct mp_chmap *dst, struct mp_chmap *a,
+                            struct mp_chmap *b)
+ {
+diff --git a/audio/out/ao_coreaudio_chmap.h b/audio/out/ao_coreaudio_chmap.h
+index d8bdc59..e179058 100644
+--- a/audio/out/ao_coreaudio_chmap.h
++++ b/audio/out/ao_coreaudio_chmap.h
+@@ -21,15 +21,29 @@
+ #include "config.h"
+ #include <AudioToolbox/AudioToolbox.h>
+ 
++// SuperViewer: the CoreAudio HAL (AudioDeviceID, AudioObject properties,
++// CoreAudio/HostTime.h) exists on macOS only. Upstream guards HAL code with
++// HAVE_COREAUDIO || HAVE_AVFOUNDATION, so an iOS or tvOS build with the
++// AVFoundation output failed (unknown type AudioDeviceID). SV_CA_HAL is that
++// test limited to macOS; the AVFoundation output needs no HAL on iOS/tvOS.
++#include <TargetConditionals.h>
++#ifndef SV_CA_HAL
++#define SV_CA_HAL (HAVE_COREAUDIO || (HAVE_AVFOUNDATION && TARGET_OS_OSX))
++#endif
++
+ struct mp_chmap;
+ 
+ int ca_label_to_mp_speaker_id(AudioChannelLabel label);
+ AudioChannelLabel mp_speaker_id_to_ca_label(int speaker_id);
+ 
++// Layout helpers with no HAL in them: also for AVFoundation on iOS/tvOS.
+ #if HAVE_COREAUDIO || HAVE_AVFOUNDATION
+ AudioChannelLayout *ca_find_standard_layout(void *talloc_ctx, AudioChannelLayout *l);
+ AudioChannelLayout *ca_get_acl(struct ao *ao, size_t *out_layout_size);
+ void ca_log_layout(struct ao *ao, int l, AudioChannelLayout *layout);
++#endif
++
++#if SV_CA_HAL
+ bool ca_init_chmap(struct ao *ao, AudioDeviceID device);
+ void ca_get_active_chmap(struct ao *ao, AudioDeviceID device, int channel_count,
+                          struct mp_chmap *out_map);
+diff --git a/audio/out/ao_coreaudio_utils.c b/audio/out/ao_coreaudio_utils.c
+index 8ff76a8..87050f3 100644
+--- a/audio/out/ao_coreaudio_utils.c
++++ b/audio/out/ao_coreaudio_utils.c
+@@ -28,14 +28,14 @@
+ #include "audio/format.h"
+ #include "osdep/mac/compat.h"
+ 
+-#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
++#if SV_CA_HAL
+ #include "audio/out/ao_coreaudio_properties.h"
+ #include <CoreAudio/HostTime.h>
+ #else
+ #include <mach/mach_time.h>
+ #endif
+ 
+-#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
++#if SV_CA_HAL
+ static bool ca_is_output_device(struct ao *ao, AudioDeviceID dev)
+ {
+     size_t n_buffers;
+@@ -80,6 +80,15 @@ void ca_get_device_list(struct ao *ao, struct ao_device_list *list)
+ coreaudio_error:
+     return;
+ }
++#else
++// SuperViewer: no HAL on iOS/tvOS, so no device list (the AVFoundation
++// output still names this as its list_devs).
++void ca_get_device_list(struct ao *ao, struct ao_device_list *list)
++{
++}
++#endif
++
++#if SV_CA_HAL
+ 
+ OSStatus ca_select_device(struct ao *ao, char* name, AudioDeviceID *device)
+ {
+@@ -300,7 +309,7 @@ int64_t ca_frames_to_ns(struct ao *ao, uint32_t frames)
+ 
+ int64_t ca_get_latency(const AudioTimeStamp *ts)
+ {
+-#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
++#if SV_CA_HAL
+     uint64_t out = AudioConvertHostTimeToNanos(ts->mHostTime);
+     uint64_t now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
+ 
+@@ -323,7 +332,7 @@ int64_t ca_get_latency(const AudioTimeStamp *ts)
+ #endif
+ }
+ 
+-#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
++#if SV_CA_HAL
+ bool ca_stream_supports_compressed(struct ao *ao, AudioStreamID stream)
+ {
+     AudioStreamRangedDescription *formats = NULL;
+diff --git a/audio/out/ao_coreaudio_utils.h b/audio/out/ao_coreaudio_utils.h
+index 85f674b..38a408c 100644
+--- a/audio/out/ao_coreaudio_utils.h
++++ b/audio/out/ao_coreaudio_utils.h
+@@ -20,6 +20,16 @@
+ #define MPV_COREAUDIO_UTILS_H
+ 
+ #include <AudioToolbox/AudioToolbox.h>
++
++// SuperViewer: the CoreAudio HAL (AudioDeviceID, AudioObject properties,
++// CoreAudio/HostTime.h) exists on macOS only. Upstream guards HAL code with
++// HAVE_COREAUDIO || HAVE_AVFOUNDATION, so an iOS or tvOS build with the
++// AVFoundation output failed (unknown type AudioDeviceID). SV_CA_HAL is that
++// test limited to macOS; the AVFoundation output needs no HAL on iOS/tvOS.
++#include <TargetConditionals.h>
++#ifndef SV_CA_HAL
++#define SV_CA_HAL (HAVE_COREAUDIO || (HAVE_AVFOUNDATION && TARGET_OS_OSX))
++#endif
+ #include <inttypes.h>
+ #include <stdbool.h>
+ 
+@@ -53,7 +63,7 @@ bool check_ca_st(struct ao *ao, int level, OSStatus code, const char *message);
+     } while (0)
+ 
+ void ca_get_device_list(struct ao *ao, struct ao_device_list *list);
+-#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
++#if SV_CA_HAL
+ OSStatus ca_select_device(struct ao *ao, char* name, AudioDeviceID *device);
+ #endif
+ 
+@@ -71,7 +81,7 @@ bool ca_asbd_is_better(AudioStreamBasicDescription *req,
+ int64_t ca_frames_to_ns(struct ao *ao, uint32_t frames);
+ int64_t ca_get_latency(const AudioTimeStamp *ts);
+ 
+-#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
++#if SV_CA_HAL
+ bool ca_stream_supports_compressed(struct ao *ao, AudioStreamID stream);
+ OSStatus ca_lock_device(AudioDeviceID device, pid_t *pid);
+ OSStatus ca_unlock_device(AudioDeviceID device, pid_t *pid);
+diff --git a/meson.build b/meson.build
+index 115db8e..033f58b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -855,10 +855,19 @@ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
+                      'audio/out/ao_coreaudio_utils.c')
+ endif
+ 
+-if features['avfoundation']
++# SuperViewer: the HAL property helpers, macOS only (cocoa is macOS only);
++# on iOS/tvOS the AVFoundation output uses no HAL.
++if features['avfoundation'] and features['cocoa']
+     sources += files('audio/out/ao_coreaudio_properties.c')
+ endif
+ 
++# SuperViewer: the AVFoundation output logs notification names through
++# cfstr_get_cstr (osdep/utils-mac.c, plain CoreFoundation), which only the
++# macOS (cocoa) build compiles; iOS/tvOS need it too.
++if features['avfoundation'] and not features['cocoa']
++    sources += files('osdep/utils-mac.c')
++endif
++
+ jack_opt = get_option('jack').require(
+     get_option('gpl'),
+     error_message: 'the build is not GPL!',
