@@ -250,6 +250,12 @@ pkgs.stdenvNoCC.mkDerivation {
     IOS_OPTIONS=(
       `# audio output features`
       -Daudiounit=enabled `# AudioUnit output for iOS`
+      `# SuperViewer: AVSampleBufferAudioRenderer output. iPhone uses it first`
+      `# (ao=avfoundation,audiounit in mpv_settings.dart): audiounit sizes its`
+      `# output to the route's channel count, and AirPods report 2, so 5.1 and`
+      `# 7.1 were downmixed before iOS could spatialize them (Plezy issue #2264).`
+      `# Built for tvOS too (same IOS_OPTIONS); Apple TV keeps audiounit for HDMI.`
+      -Davfoundation=enabled `# AVFoundation audio output`
     )
 
     IOS_VIDEO_OPTIONS=(
