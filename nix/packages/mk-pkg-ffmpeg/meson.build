@@ -263,12 +263,6 @@ video_default_options = [
 
 audio_full_options = [
     '--enable-decoders',
-    # SuperViewer audio decoder policy (Dec 2026): E-AC-3 is decoded only by
-    # the system's decoder, which on every Apple platform is AudioToolbox
-    # (eac3_at, enabled with the other decoders above), so FFmpeg's own
-    # E-AC-3 decoder is left out. AC-3 keeps FFmpeg's decoder as a fallback
-    # behind ac3_at (mpv_settings.dart prefers ac3_at).
-    '--disable-decoder=eac3',
     '--enable-hwaccels',
     '--enable-parsers',
     '--enable-demuxers',
