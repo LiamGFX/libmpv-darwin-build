@@ -1,14 +1,15 @@
-From f57f64cc01a4d216690b52aa539ff87c00b832db Mon Sep 17 00:00:00 2001
+From 346df8faa1bcc3dd32cc305b2230a62c405c00b7 Mon Sep 17 00:00:00 2001
 From: SuperViewer <noreply@superviewer.invalid>
 Date: Mon, 23 Nov 2026 07:25:09 +0000
 Subject: [PATCH] audio/out: add SuperViewer PCM tap for the visualizer
 
 ---
  audio/out/ao.c         |   3 +
- audio/out/sv_pcm_tap.c | 214 +++++++++++++++++++++++++++++++++++++++++
- audio/out/sv_pcm_tap.h |  21 +++++
+ audio/out/buffer.c     |   4 +
+ audio/out/sv_pcm_tap.c | 287 +++++++++++++++++++++++++++++++++++++++++
+ audio/out/sv_pcm_tap.h |  29 +++++
  meson.build            |   1 +
- 4 files changed, 239 insertions(+)
+ 5 files changed, 324 insertions(+)
  create mode 100644 audio/out/sv_pcm_tap.c
  create mode 100644 audio/out/sv_pcm_tap.h
 
@@ -33,12 +34,35 @@ index 4e5e9e3..36f6fce 100644
  }
  
  static int get_conv_type(struct ao_convert_fmt *fmt)
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index 277b524..cfe0c36 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -23,6 +23,7 @@
+ 
+ #include "ao.h"
+ #include "internal.h"
++#include "sv_pcm_tap.h"
+ #include "audio/aframe.h"
+ #include "audio/format.h"
+ 
+@@ -181,7 +182,10 @@ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+     struct buffer_state *p = ao->buffer_state;
+     mp_assert(!ao->driver->write);
+ 
++    // SuperViewer: when this chunk reaches the speaker, for the PCM tap.
++    sv_pcm_tap_set_out_time(out_time_ns, samples);
+     int pos = read_buffer(ao, data, samples, eof, pad_silence);
++    sv_pcm_tap_set_out_time(0, 0);
+ 
+     if (pos > 0)
+         p->end_time_ns = out_time_ns;
 diff --git a/audio/out/sv_pcm_tap.c b/audio/out/sv_pcm_tap.c
 new file mode 100644
-index 0000000..830bc75
+index 0000000..5c0f537
 --- /dev/null
 +++ b/audio/out/sv_pcm_tap.c
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,287 @@
 +/*
 + * SuperViewer PCM tap: a copy of the post-filter audio that the audio
 + * output is about to play, for SuperViewer's visualizer (projectM).
@@ -80,6 +104,7 @@ index 0000000..830bc75
 +#include "audio/out/ao.h"
 +#include "audio/out/internal.h"
 +#include "audio/out/sv_pcm_tap.h"
++#include "osdep/timer.h"
 +
 +// Export the reader functions from libmpv. Defined here rather than taken
 +// from the client API header, whose path differs between mpv versions
@@ -130,6 +155,17 @@ index 0000000..830bc75
 +// instead of reading a clock keeps this file free of mpv's time helpers,
 +// which differ between the mpv versions it must build on.
 +static int64_t ignored;
++
++// Where the sound is (see sv_pcm_tap_playing): frame [anchor_frame] of the
++// ring's numbering reaches the speaker at mp_time_ns() [anchor_ns]; 0 when
++// unknown (a push output, or nothing played yet). Set by the owner's writes.
++static uint64_t anchor_frame;
++static int64_t anchor_ns;
++
++// The current chunk's speaker time, from sv_pcm_tap_set_out_time. Per thread:
++// each player's audio thread asks for its own chunks.
++static _Thread_local int64_t chunk_out_ns;
++static _Thread_local int chunk_samples;
 +
 +// One sample of any PCM format as float in [-1, 1].
 +static float sample_at(int fmt, void **data, bool planar, int ch, int chans,
@@ -185,6 +221,16 @@ index 0000000..830bc75
 +    if (rate != ao->samplerate) {
 +        rate = ao->samplerate;
 +        total = 0;   // new rate: older frames would be read at the wrong speed
++        anchor_ns = 0;
++    }
++
++    // The chunk's last sample (chunk_samples, silence padding included)
++    // plays at chunk_out_ns; this chunk starts at frame [total].
++    if (chunk_out_ns > 0 && chunk_samples > 0) {
++        anchor_frame = total + (uint64_t)chunk_samples - 1;
++        anchor_ns = chunk_out_ns;
++    } else {
++        anchor_ns = 0;
 +    }
 +
 +    // Fold to stereo straight into the ring (no shared scratch buffer, which
@@ -210,6 +256,38 @@ index 0000000..830bc75
 +    lock_release();
 +}
 +
++void sv_pcm_tap_set_out_time(int64_t out_time_ns, int samples)
++{
++    chunk_out_ns = out_time_ns;
++    chunk_samples = samples;
++}
++
++// The frame (in sv_pcm_tap_read's numbering) that is reaching the speaker
++// now: the newest frame written, minus what the output still holds. Lets the
++// visualizer draw what is heard rather than what is about to be played (the
++// difference is the output's buffer plus the device latency, often 50 to
++// 300 ms, more on Bluetooth). Without timing from the output (push outputs)
++// it is the newest frame, the tap's old behaviour.
++SV_PCM_TAP_EXPORT uint64_t sv_pcm_tap_playing(void)
++{
++    lock_wait();
++    uint64_t end = total;
++    uint64_t at = end;
++    if (anchor_ns > 0 && rate > 0) {
++        int64_t ahead_ns = anchor_ns - mp_time_ns();
++        // Frames between the anchor and the speaker; negative means the
++        // anchor has already played (the output went quiet since).
++        double ahead = (double)ahead_ns * rate / 1e9;
++        double playing = (double)anchor_frame - ahead;
++        if (playing < 0)
++            at = 0;
++        else if (playing < (double)end)
++            at = (uint64_t)playing;
++    }
++    lock_release();
++    return at;
++}
++
 +// Turn the tap on or off. Off costs the audio thread one atomic load.
 +SV_PCM_TAP_EXPORT void sv_pcm_tap_enable(int on)
 +{
@@ -222,19 +300,30 @@ index 0000000..830bc75
 +    __atomic_store_n(&enabled, on != 0, __ATOMIC_SEQ_CST);
 +}
 +
-+// Copy the stereo frames written since *cursor (at most max_frames, the
-+// newest ones if more are waiting) into dst as interleaved L/R floats.
-+// Updates *cursor and *out_rate. Returns the number of frames copied.
-+// Start with *cursor = 0; a cursor ahead of the writer (after a rate
-+// change reset) is moved back to the writer.
-+SV_PCM_TAP_EXPORT int sv_pcm_tap_read(float *dst, int max_frames, uint64_t *cursor,
-+                               int *out_rate)
++// Copy the stereo frames from *cursor up to frame [until] (at most
++// max_frames, the newest ones if more are waiting; [until] is usually
++// sv_pcm_tap_playing()) into dst as interleaved L/R floats. Updates *cursor
++// and *out_rate. Returns the number of frames copied. Start with *cursor = 0;
++// a cursor ahead of the writer (after a rate change reset) is moved back to
++// the writer, while a cursor only ahead of [until] (the playing estimate
++// stepped back a little) waits there, so no frame is given twice.
++SV_PCM_TAP_EXPORT int sv_pcm_tap_read_until(float *dst, int max_frames,
++                                     uint64_t *cursor, int *out_rate,
++                                     uint64_t until)
 +{
 +    if (!dst || max_frames <= 0 || !cursor)
 +        return 0;
 +    lock_wait();
-+    uint64_t end = total;
-+    uint64_t from = *cursor > end ? end : *cursor;
++    if (*cursor > total)
++        *cursor = total;
++    uint64_t end = total < until ? total : until;
++    if (*cursor >= end) {
++        if (out_rate)
++            *out_rate = rate;
++        lock_release();
++        return 0;
++    }
++    uint64_t from = *cursor;
 +    uint64_t avail = end - from;
 +    uint64_t keep = (uint64_t)max_frames < RING_FRAMES ? (uint64_t)max_frames
 +                                                       : RING_FRAMES;
@@ -253,12 +342,20 @@ index 0000000..830bc75
 +    lock_release();
 +    return (int)avail;
 +}
++
++// As sv_pcm_tap_read_until, up to the newest frame written. Kept for readers
++// built before sv_pcm_tap_read_until existed.
++SV_PCM_TAP_EXPORT int sv_pcm_tap_read(float *dst, int max_frames, uint64_t *cursor,
++                               int *out_rate)
++{
++    return sv_pcm_tap_read_until(dst, max_frames, cursor, out_rate, UINT64_MAX);
++}
 diff --git a/audio/out/sv_pcm_tap.h b/audio/out/sv_pcm_tap.h
 new file mode 100644
-index 0000000..66d7f1b
+index 0000000..7ecca4f
 --- /dev/null
 +++ b/audio/out/sv_pcm_tap.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,29 @@
 +/*
 + * SuperViewer PCM tap: a copy of the post-filter audio that the audio
 + * output is about to play, for SuperViewer's visualizer (projectM).
@@ -275,16 +372,24 @@ index 0000000..66d7f1b
 +
 +struct ao;
 +
++#include <stdint.h>
++
 +// Called from ao_post_process_data() on every chunk the output plays.
 +// Returns at once while no reader has enabled the tap.
 +void sv_pcm_tap_write(struct ao *ao, void **data, int num_samples);
 +
++// Called by ao_read_data around each chunk a pull output asks for: the
++// mp_time_ns() at which the chunk's last sample (of samples) reaches the
++// speaker, so the tap knows how far ahead of the sound its frames are.
++// 0 clears it (push outputs never set it, and their chunks carry no time).
++void sv_pcm_tap_set_out_time(int64_t out_time_ns, int samples);
++
 +#endif
 diff --git a/meson.build b/meson.build
-index 656d156..9bb33e2 100644
+index fb10be5..c6795be 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -73,6 +73,7 @@ sources = files(
+@@ -70,6 +70,7 @@ sources = files(
      'audio/fmt-conversion.c',
      'audio/format.c',
      'audio/out/ao.c',
