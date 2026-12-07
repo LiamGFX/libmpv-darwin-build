@@ -1,0 +1,145 @@
+videotoolbox: decode Dolby Vision profile 5 with the Dolby Vision decoder
+
+SuperViewer. Profile 5 has no HDR10 base layer, so decoded as plain HEVC its
+IPTPQc2 picture shows green and purple (mpv's avsbuf video output on iPhone
+and Apple TV). For profile 5 with RPUs, on hardware that decodes Dolby
+Vision, the session is made for 'dvh1' with the stream's dvcC record, and
+each frame's RPU is passed back in after its slices, as VLC's VideoToolbox
+decoder does (LGPL; pattern followed, no code copied). VideoToolbox then
+reshapes to BT.2020 PQ. Other profiles, and macOS, keep the HEVC path.
+Drop when FFmpeg's VideoToolbox hwaccel handles Dolby Vision itself.
+
+diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
+index ccba249..31b448f 100644
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -27,6 +27,7 @@
+ #include "libavutil/mem.h"
+ #include "vt_internal.h"
+ #include "libavutil/avutil.h"
++#include "libavutil/dovi_meta.h"
+ #include "libavutil/hwcontext.h"
+ #include "libavutil/pixdesc.h"
+ #include "bytestream.h"
+@@ -60,6 +61,60 @@ enum { kCMVideoCodecType_VP9 = 'vp09' };
+ enum { kCMVideoCodecType_AV1 = 'av01' };
+ #endif
+ 
++/* SuperViewer: Dolby Vision profile 5 through VideoToolbox's own Dolby
++ * Vision decoder, the way VLC does it (modules/codec/videotoolbox/decoder.c,
++ * vt_utils.c cfdict_set_dovi_config). Profile 5 has no HDR10 base: decoded as
++ * plain HEVC, its IPTPQc2 picture shows green and purple. Decoded as 'dvh1'
++ * with the stream's dvcC record and each frame's RPU, VideoToolbox applies
++ * the reshaping and outputs BT.2020 PQ. Other profiles keep the HEVC path
++ * (their base layer is HDR10, HLG or SDR). */
++#define SV_CODEC_TYPE_DOVI_HEVC 'dvh1'
++
++/* The stream's Dolby Vision configuration (from the container), or NULL. */
++static const AVDOVIDecoderConfigurationRecord *sv_dovi_config(AVCodecContext *avctx)
++{
++    const AVPacketSideData *sd = av_packet_side_data_get(avctx->coded_side_data,
++                                                         avctx->nb_coded_side_data,
++                                                         AV_PKT_DATA_DOVI_CONF);
++    if (!sd || sd->size < sizeof(AVDOVIDecoderConfigurationRecord))
++        return NULL;
++    return (const AVDOVIDecoderConfigurationRecord *)sd->data;
++}
++
++/* Profile 5 with RPUs, on an iPhone or Apple TV whose hardware decodes Dolby
++ * Vision. iOS and tvOS only: there mpv's avsbuf output shows the decoder's
++ * frames as they are. macOS draws through mpv's own renderer, which reads
++ * the frame's Dolby Vision metadata itself, so its decoding is left alone. */
++static int sv_use_dovi_decoder(AVCodecContext *avctx)
++{
++#if TARGET_OS_IPHONE && AV_HAS_BUILTIN(__builtin_available)
++    const AVDOVIDecoderConfigurationRecord *cfg = sv_dovi_config(avctx);
++    if (!cfg || cfg->dv_profile != 5 || !cfg->rpu_present_flag)
++        return 0;
++    if (__builtin_available(iOS 11.0, tvOS 11.0, *))
++        return VTIsHardwareDecodeSupported(SV_CODEC_TYPE_DOVI_HEVC);
++#endif
++    return 0;
++}
++
++/* The 24-byte dvcC box body (ISO BMFF Dolby Vision configuration record),
++ * the same bytes VLC's cfdict_set_dovi_config writes. */
++static CFDataRef sv_dvcc_create(AVCodecContext *avctx)
++{
++    const AVDOVIDecoderConfigurationRecord *cfg = sv_dovi_config(avctx);
++    uint8_t record[24] = { 0 };
++    if (!cfg)
++        return NULL;
++    record[0] = cfg->dv_version_major;
++    record[1] = cfg->dv_version_minor;
++    record[2] = cfg->dv_profile << 1 | cfg->dv_level >> 5;
++    record[3] = (cfg->dv_level & 0x1f) << 3 | cfg->rpu_present_flag << 2 |
++                cfg->el_present_flag << 1 | cfg->bl_present_flag;
++    record[4] = cfg->dv_bl_signal_compatibility_id << 4 |
++                cfg->dv_md_compression << 2;
++    return CFDataCreate(kCFAllocatorDefault, record, sizeof(record));
++}
++
+ #define VIDEOTOOLBOX_ESDS_EXTRADATA_PADDING  12
+ 
+ typedef struct VTHWFrame {
+@@ -870,6 +925,18 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
+         if (data)
+             CFDictionarySetValue(avc_info, CFSTR("hvcC"), data);
+         break;
++    case SV_CODEC_TYPE_DOVI_HEVC : {
++        /* SuperViewer: Dolby Vision profile 5, the HEVC record plus dvcC. */
++        CFDataRef dvcc = sv_dvcc_create(avctx);
++        data = ff_videotoolbox_hvcc_extradata_create(avctx);
++        if (data)
++            CFDictionarySetValue(avc_info, CFSTR("hvcC"), data);
++        if (dvcc) {
++            CFDictionarySetValue(avc_info, CFSTR("dvcC"), dvcc);
++            CFRelease(dvcc);
++        }
++        break;
++    }
+ #if CONFIG_VP9_VIDEOTOOLBOX_HWACCEL
+     case kCMVideoCodecType_VP9 :
+         data = ff_videotoolbox_vpcc_extradata_create(avctx);
+@@ -921,6 +988,11 @@ static int videotoolbox_start(AVCodecContext *avctx)
+         break;
+     case AV_CODEC_ID_HEVC :
+         videotoolbox->cm_codec_type = kCMVideoCodecType_HEVC;
++        if (sv_use_dovi_decoder(avctx)) {
++            /* SuperViewer: see SV_CODEC_TYPE_DOVI_HEVC. */
++            av_log(avctx, AV_LOG_INFO, "Dolby Vision profile 5: using the VideoToolbox Dolby Vision decoder\n");
++            videotoolbox->cm_codec_type = SV_CODEC_TYPE_DOVI_HEVC;
++        }
+         break;
+     case AV_CODEC_ID_MPEG1VIDEO :
+         videotoolbox->cm_codec_type = kCMVideoCodecType_MPEG1Video;
+@@ -1126,6 +1198,29 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+     int ret;
+ 
++    /* SuperViewer: the Dolby Vision decoder needs each frame's RPU, which the
++     * HEVC decoder keeps out of the slices it hands over; it is on the frame
++     * as side data (the NAL payload as in the stream, after its 2-byte
++     * header), so it goes back in as a type 62 NAL after the slices, where
++     * RPUs sit in an access unit. */
++    AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
++    if (videotoolbox && videotoolbox->cm_codec_type == SV_CODEC_TYPE_DOVI_HEVC) {
++        const AVFrameSideData *rpu =
++            av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
++        if (rpu && rpu->size > 0) {
++            uint8_t *nal = av_malloc(rpu->size + 2);
++            if (!nal)
++                return AVERROR(ENOMEM);
++            nal[0] = 62 << 1; /* nal_unit_type 62, layer 0 */
++            nal[1] = 1;       /* temporal id 0 (plus one) */
++            memcpy(nal + 2, rpu->data, rpu->size);
++            ret = videotoolbox_common_decode_slice(avctx, nal, rpu->size + 2);
++            av_free(nal);
++            if (ret < 0)
++                return ret;
++        }
++    }
++
+     ret = ff_videotoolbox_common_end_frame(avctx, frame);
+     vtctx->bitstream_size = 0;
+     return ret;

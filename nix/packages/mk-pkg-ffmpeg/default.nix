@@ -45,6 +45,8 @@ let
     # vp9-hwaccel, hls-mp4-seek and ios-hdr-texture were dropped with the
     # move to FFmpeg 8.0.3; see patches/README.md.
     patch -p1 <${../../../patches/ffmpeg-fix-dash-base-url-escape.patch}
+    # Dolby Vision profile 5 through VideoToolbox's Dolby Vision decoder.
+    patch -p1 <${../../../patches/ffmpeg-sv-videotoolbox-dovi-p5.patch}
     cd -
 
     cp ${./meson.build} $src/meson.build

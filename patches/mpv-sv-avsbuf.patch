@@ -72,7 +72,7 @@ new file mode 100644
 index 0000000..0f3a176
 --- /dev/null
 +++ b/video/out/vo_avsbuf.m
-@@ -0,0 +1,954 @@
+@@ -0,0 +1,1193 @@
 +/*
 + * avsbuf video output: shows frames on an AVSampleBufferDisplayLayer
 + * (iOS / tvOS), written for SuperViewer.
@@ -111,10 +111,28 @@ index 0000000..0f3a176
 + *   values upload_sw already sets for software frames).
 + * - Match Content (tvOS 17): when the user turned it on, the TV is asked for
 + *   the film's dynamic range and frame rate from the first frame's format
-+ *   description and frame duration, as AVPlayerViewController does for
++ *   description and frame rate, as AVPlayerViewController does for
 + *   AVPlayer. The mode is put back a moment after the VO closes, unless
 + *   another player (this VO or the app's AVPlayer engine) took it over
 + *   since: whoever sets criteria posts SVDisplayCriteriaSetNotification.
++ *   The request is made in reconfig, which the player waits for before it
++ *   starts the sound, and reconfig then waits for the TV's HDMI mode switch
++ *   (the screen is black for a second or two), so the film starts once the
++ *   TV shows it instead of losing its opening (Dec 6; the app's AVPlayer
++ *   engine waits the same way). The switch is followed on the main thread
++ *   through KVO into an atomic; the VO thread only polls, so a busy main
++ *   thread costs at most MODE_WAIT_MAX and can never deadlock it.
++ *   Dolby Vision frames (mpv marks them PL_COLOR_SYSTEM_DOLBYVISION) ask for
++ *   a 'dvh1' format, so the TV goes to Dolby Vision mode rather than HDR10,
++ *   as VLC's VLCSampleBufferDisplay.m does.
++ * - Refresh-aligned stamps (Dec 6, Apple TV): a stamp that falls on a
++ *   refresh boundary can land on either refresh from one frame to the next,
++ *   which shows as uneven motion. A CADisplayLink reports each refresh, and
++ *   each frame's stamp is moved to the middle of the refresh period before
++ *   the refresh nearest its time, so the layer always picks that refresh
++ *   (Plezy's refinement of the queue lead; pattern only, its code is GPL).
++ *   Without recent refresh reports (the app in the background, PiP) stamps
++ *   are used as they are.
 + * - Recovery: iOS can revoke the layer's decoder resources (e.g. in the
 + *   background). A failed layer that reports requiresFlushToResumeDecoding is
 + *   flushed, on that notification and when the app becomes active; frames are
@@ -175,7 +193,9 @@ index 0000000..0f3a176
 +#include "video/mp_image.h"
 +#include "vo.h"
 +
++#include <math.h>
 +#include <pthread.h>
++#include <unistd.h>
 +
 +// Main-thread callbacks (layer bounds KVO, app/layer notifications) reach the
 +// VO through this object. uninit() clears `vo` under the lock, so a callback
@@ -190,8 +210,23 @@ index 0000000..0f3a176
 +    // Main thread only: this VO set the TV's display criteria and nobody
 +    // has set others since.
 +    bool owns_criteria;
++    // Match Content wait (__atomic builtins): criteria_state is
++    // CRITERIA_ASKED until the main thread has acted, then CRITERIA_SET (a
++    // switch may follow) or CRITERIA_NO_WAIT; mode_switching mirrors the
++    // display manager's isDisplayModeSwitchInProgress.
++    int criteria_state;
++    int mode_switching;
++    // Main thread only: the display manager observed for the above (+1).
++    id observed_manager;
++    // Refresh timing from the display link (__atomic builtins), ns on the
++    // CACurrentMediaTime clock: the next refresh, the period, and when the
++    // link last ticked.
++    int64_t next_vsync_ns, period_ns, tick_ns;
++    CADisplayLink *link; // main thread only
 +}
 +@end
++
++enum { CRITERIA_ASKED, CRITERIA_SET, CRITERIA_NO_WAIT };
 +
 +// Shared with the app's AVPlayer engine (sv_avplayer), by name: posted on
 +// the main thread by whoever sets the TV's display criteria, object = the
@@ -201,6 +236,22 @@ index 0000000..0f3a176
 +// Frames are handed to the layer this far ahead of their display time:
 +// max(128 ms, 4 refreshes at 24 Hz). See the design notes.
 +#define QUEUE_LEAD_NS 167000000LL
++
++// Match Content wait (see the design notes): how long the main thread may
++// take to set the criteria, how long a switch may take to start, and the
++// longest the start of a film is held for a switch that never ends.
++#define CRITERIA_SET_MAX_NS 1000000000LL
++#define MODE_SWITCH_GRACE_NS 500000000LL
++#define MODE_WAIT_MAX_NS 5000000000LL
++#define MODE_POLL_US 20000
++
++// Refresh reports older than this are stale (background, PiP).
++#define VSYNC_STALE_NS 1000000000LL
++
++static int64_t host_ns(void)
++{
++    return (int64_t)(CACurrentMediaTime() * 1e9);
++}
 +
 +static void request_recover(struct vo *vo);
 +static void update_layer_size(struct vo *vo, CGRect bounds, CGFloat scale);
@@ -222,11 +273,26 @@ index 0000000..0f3a176
 +- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
 +                        change:(NSDictionary *)change context:(void *)context
 +{
++    if ([keyPath isEqualToString:@"displayModeSwitchInProgress"]) {
++        // The display manager (Match Content wait), main thread.
++        int on = [[object valueForKey:keyPath] boolValue] ? 1 : 0;
++        __atomic_store_n(&mode_switching, on, __ATOMIC_RELEASE);
++        return;
++    }
 +    CALayer *layer = object;
 +    pthread_mutex_lock(&lock);
 +    if (vo)
 +        update_layer_size(vo, layer.bounds, layer.contentsScale);
 +    pthread_mutex_unlock(&lock);
++}
++// Display link, main thread: the next refresh and the refresh period.
++- (void)tick:(CADisplayLink *)l
++{
++    int64_t next = (int64_t)(l.targetTimestamp * 1e9);
++    int64_t period = (int64_t)((l.targetTimestamp - l.timestamp) * 1e9);
++    __atomic_store_n(&next_vsync_ns, next, __ATOMIC_RELAXED);
++    __atomic_store_n(&period_ns, period, __ATOMIC_RELAXED);
++    __atomic_store_n(&tick_ns, host_ns(), __ATOMIC_RELEASE);
 +}
 +- (void)recover:(NSNotification *)note
 +{
@@ -408,6 +474,16 @@ index 0000000..0f3a176
 +        // Initial size, then every change (the layer is resized by the app).
 +        [layer addObserver:observer forKeyPath:@"bounds" options:0 context:NULL];
 +        [observer observeValueForKeyPath:@"bounds" ofObject:layer change:nil context:NULL];
++#if TARGET_OS_TV
++        // Refresh reports for refresh-aligned stamps. Apple TV only: the
++        // judder was measured there, and an iPhone's ProMotion screen
++        // changes its refresh rate by itself. The link keeps the observer
++        // until uninit invalidates it.
++        observer->link = [CADisplayLink displayLinkWithTarget:observer
++                                                     selector:@selector(tick:)];
++        [observer->link addToRunLoop:[NSRunLoop mainRunLoop]
++                             forMode:NSRunLoopCommonModes];
++#endif
 +        [layer release]; [osd release]; [observer release];
 +    });
 +    return 0;
@@ -428,13 +504,18 @@ index 0000000..0f3a176
 +    p->fmt_desc = NULL;
 +}
 +
-+static int reconfig(struct vo *vo, struct mp_image_params *params)
++static void match_display_now(struct vo *vo, struct mp_image *img);
++
++// reconfig2 rather than reconfig: the first frame gives Match Content its
++// format and frame rate before playback starts (see the design notes).
++static int reconfig2(struct vo *vo, struct mp_image *img)
 +{
 +    struct priv *p = vo->priv;
-+    p->params = *params;
++    p->params = img->params;
 +    release_fmt_desc(p);
 +    p->criteria_tried = false;
 +    check_resize(vo);
++    match_display_now(vo, img);
 +    return 0;
 +}
 +
@@ -444,6 +525,9 @@ index 0000000..0f3a176
 +    case PL_COLOR_SYSTEM_BT_601:     return kCVImageBufferYCbCrMatrix_ITU_R_601_4;
 +    case PL_COLOR_SYSTEM_BT_2020_NC: return kCVImageBufferYCbCrMatrix_ITU_R_2020;
 +    case PL_COLOR_SYSTEM_SMPTE_240M: return kCVImageBufferYCbCrMatrix_SMPTE_240M_1995;
++    // Dolby Vision profile 5 from VideoToolbox's Dolby Vision decoder
++    // (ffmpeg-sv-videotoolbox-dovi-p5.patch) comes out reshaped to BT.2020.
++    case PL_COLOR_SYSTEM_DOLBYVISION: return kCVImageBufferYCbCrMatrix_ITU_R_2020;
 +    default:                         return kCVImageBufferYCbCrMatrix_ITU_R_709_2;
 +    }
 +}
@@ -562,8 +646,133 @@ index 0000000..0f3a176
 +}
 +#endif
 +
-+// Match Content (see the design notes): once per reconfig, from the first
-+// frame with a known duration. VO thread; the work runs on main.
++#if TARGET_OS_TV
++// The format description Match Content asks for (+1), or NULL. Dolby Vision
++// as 'dvh1' (VLC does the same), so the TV is asked for its Dolby Vision
++// mode; otherwise the frame's own format with its colour tags.
++static CMVideoFormatDescriptionRef criteria_format(struct vo *vo, struct mp_image *img)
++{
++    struct priv *p = vo->priv;
++    CMVideoFormatDescriptionRef desc = NULL;
++    bool dovi = p->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
++    if (!dovi && img->imgfmt == IMGFMT_VIDEOTOOLBOX && img->planes[3]) {
++        CVPixelBufferRef buf = (CVPixelBufferRef)img->planes[3];
++        attach_missing_color(vo, buf);
++        if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, buf, &desc) != noErr)
++            desc = NULL;
++        return desc;
++    }
++    // Dolby Vision is reshaped to BT.2020 PQ (see cv_matrix).
++    NSDictionary *ext = @{
++        (__bridge NSString *)kCVImageBufferYCbCrMatrixKey: (__bridge id)(dovi
++            ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : cv_matrix(p->params.repr.sys)),
++        (__bridge NSString *)kCVImageBufferColorPrimariesKey: (__bridge id)(dovi
++            ? kCVImageBufferColorPrimaries_ITU_R_2020 : cv_primaries(p->params.color.primaries)),
++        (__bridge NSString *)kCVImageBufferTransferFunctionKey: (__bridge id)(dovi
++            ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : cv_transfer(p->params.color.transfer)),
++    };
++    CMVideoCodecType type = dovi ? 'dvh1'
++        : (img->imgfmt == IMGFMT_P010 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
++                                      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
++    if (CMVideoFormatDescriptionCreate(NULL, type, img->w, img->h,
++                                       (__bridge CFDictionaryRef)ext, &desc) != noErr)
++        desc = NULL;
++    return desc;
++}
++
++// VO thread, inside reconfig: hold the start of playback while the TV
++// changes mode. Polls atomics only (see the design notes).
++static void wait_for_display_mode(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    AVSBufObserver *o = p->observer;
++    int64_t start = mp_time_ns();
++    // The main thread sets the criteria; a busy one is not waited for long.
++    while (__atomic_load_n(&o->criteria_state, __ATOMIC_ACQUIRE) == CRITERIA_ASKED) {
++        if (mp_time_ns() - start > CRITERIA_SET_MAX_NS) {
++            MP_WARN(vo, "Match Content: criteria not set in time, not waiting\n");
++            return;
++        }
++        usleep(MODE_POLL_US);
++    }
++    if (__atomic_load_n(&o->criteria_state, __ATOMIC_ACQUIRE) != CRITERIA_SET)
++        return;
++    // A switch shows as in progress shortly after the criteria are set; if
++    // none starts within the grace, the TV was already in that mode.
++    int64_t set_at = mp_time_ns();
++    bool started = false;
++    while (true) {
++        bool on = __atomic_load_n(&o->mode_switching, __ATOMIC_ACQUIRE);
++        int64_t now = mp_time_ns();
++        if (on)
++            started = true;
++        if (started && !on)
++            break;
++        if (!started && now - set_at > MODE_SWITCH_GRACE_NS)
++            return;
++        if (now - start > MODE_WAIT_MAX_NS) {
++            MP_WARN(vo, "Match Content: mode switch still running, starting anyway\n");
++            return;
++        }
++        usleep(MODE_POLL_US);
++    }
++    MP_VERBOSE(vo, "Match Content: TV mode switch took %.2f s\n",
++               (mp_time_ns() - set_at) / 1e9);
++}
++#endif
++
++// Match Content at reconfig (see the design notes): asks for the first
++// frame's format and frame rate and waits for the switch. Without a frame
++// rate (some streams), match_display does it at the first frame instead,
++// without the wait.
++static void match_display_now(struct vo *vo, struct mp_image *img)
++{
++#if TARGET_OS_TV
++    struct priv *p = vo->priv;
++    if (img->nominal_fps <= 0)
++        return;
++    if (@available(tvOS 17.0, *)) {
++        CMVideoFormatDescriptionRef desc = criteria_format(vo, img);
++        if (!desc)
++            return;
++        p->criteria_tried = true;
++        float fps = (float)img->nominal_fps;
++        AVSBufObserver *observer = [p->observer retain];
++        __atomic_store_n(&observer->criteria_state, CRITERIA_ASKED, __ATOMIC_RELEASE);
++        dispatch_async(dispatch_get_main_queue(), ^{
++            int state = CRITERIA_NO_WAIT;
++            AVDisplayManager *manager = display_manager();
++            if (manager && manager.displayCriteriaMatchingEnabled) {
++                AVDisplayCriteria *criteria =
++                    [[AVDisplayCriteria alloc] initWithRefreshRate:fps formatDescription:desc];
++                // Already in that mode (the next episode): no switch to wait for.
++                if (![manager.preferredDisplayCriteria isEqual:criteria])
++                    state = CRITERIA_SET;
++                if (!observer->observed_manager) {
++                    observer->observed_manager = [manager retain];
++                    [manager addObserver:observer forKeyPath:@"displayModeSwitchInProgress"
++                                 options:NSKeyValueObservingOptionInitial context:NULL];
++                }
++                manager.preferredDisplayCriteria = criteria;
++                [criteria release];
++                [[NSNotificationCenter defaultCenter]
++                    postNotificationName:SVDisplayCriteriaSetNotification object:observer];
++                observer->owns_criteria = true;
++            }
++            __atomic_store_n(&observer->criteria_state, state, __ATOMIC_RELEASE);
++            CFRelease(desc);
++            [observer release];
++        });
++        MP_VERBOSE(vo, "Match Content: asked for %.3f fps%s\n", fps,
++                   p->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION ? " (Dolby Vision)" : "");
++        wait_for_display_mode(vo);
++    }
++#endif
++}
++
++// Match Content without a container frame rate: once per reconfig, from the
++// first frame with a known duration, without waiting. VO thread; the work
++// runs on main.
 +static void match_display(struct vo *vo, struct vo_frame *frame)
 +{
 +    struct priv *p = vo->priv;
@@ -741,6 +950,25 @@ index 0000000..0f3a176
 +    return NULL;
 +}
 +
++// The middle of the refresh period before the refresh nearest `when`
++// (seconds, host clock), so the layer shows the frame on that refresh even
++// if the stamp jitters a little either way; `when` as it is without recent
++// refresh reports (see the design notes).
++static CFTimeInterval align_to_refresh(struct priv *p, CFTimeInterval when)
++{
++    AVSBufObserver *o = p->observer;
++    int64_t tick = __atomic_load_n(&o->tick_ns, __ATOMIC_ACQUIRE);
++    int64_t next = __atomic_load_n(&o->next_vsync_ns, __ATOMIC_RELAXED);
++    int64_t period = __atomic_load_n(&o->period_ns, __ATOMIC_RELAXED);
++    if (tick <= 0 || period <= 0 || host_ns() - tick > VSYNC_STALE_NS)
++        return when;
++    int64_t w = (int64_t)(when * 1e9);
++    // Refreshes counted from the last reported one, to the nearest.
++    int64_t k = (int64_t)llround((double)(w - next) / period);
++    int64_t refresh = next + k * period;
++    return (refresh - period / 2) / 1e9;
++}
++
 +static void enqueue(struct vo *vo, CVPixelBufferRef buf, int64_t pts_ns, bool now)
 +{
 +    struct priv *p = vo->priv;
@@ -757,8 +985,10 @@ index 0000000..0f3a176
 +    // Host-clock display time: CACurrentMediaTime() plus how far in the future
 +    // mpv wants the frame.
 +    CFTimeInterval when = CACurrentMediaTime();
-+    if (!now && pts_ns > 0)
++    if (!now && pts_ns > 0) {
 +        when += (pts_ns - mp_time_ns()) / 1e9;
++        when = align_to_refresh(p, when);
++    }
 +    CMSampleTimingInfo timing = {
 +        .duration = kCMTimeInvalid,
 +        .presentationTimeStamp = CMTimeMakeWithSeconds(when, 1000000000),
@@ -1005,6 +1235,15 @@ index 0000000..0f3a176
 +#endif
 +    dispatch_async(dispatch_get_main_queue(), ^{
 +        [layer removeObserver:observer forKeyPath:@"bounds"];
++        // Releases the link's hold on the observer.
++        [observer->link invalidate];
++        observer->link = nil;
++        if (observer->observed_manager) {
++            [observer->observed_manager removeObserver:observer
++                                            forKeyPath:@"displayModeSwitchInProgress"];
++            [observer->observed_manager release];
++            observer->observed_manager = nil;
++        }
 +        [osd removeFromSuperlayer];
 +        [layer flushAndRemoveImage];
 +        [osd release];
@@ -1020,7 +1259,7 @@ index 0000000..0f3a176
 +    .caps = VO_CAP_ROTATE90,
 +    .preinit = preinit,
 +    .query_format = query_format,
-+    .reconfig = reconfig,
++    .reconfig2 = reconfig2,
 +    .control = control,
 +    .draw_frame = draw_frame,
 +    .flip_page = flip_page,

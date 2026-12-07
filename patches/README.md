@@ -13,7 +13,7 @@ Pinned: mpv 0.41.0, FFmpeg 8.0.3, libplacebo 7.360.1.
 | `mpv-sv-pcm-tap.patch` | SuperViewer | Copies the final post-filter PCM (after HRIR) for the visualizer; new file `audio/out/sv_pcm_tap.c`, one hook in `ao_post_process_data()`. From sv13 also two lines in `buffer.c` (`ao_read_data_locked`) passing the chunk's speaker time, so `sv_pcm_tap_playing()` / `sv_pcm_tap_read_until()` keep the visualizer in step with what is heard. | Never (ours). |
 | `mpv-sv-ios-avfoundation.patch` | SuperViewer | Lets the AVFoundation audio output build for iOS and tvOS: CoreAudio HAL code limited to macOS (`SV_CA_HAL`), an empty device list there, the macOS-only device UID skipped, `osdep/utils-mac.c` built. Needed since sv13 enables `-Davfoundation` for iPhone multichannel Spatial Audio. | When upstream mpv guards the HAL by platform. |
 | `mpv-audiounit-shared-session.patch` | Inherited (fork) | Reference-counts the iOS AVAudioSession so one player's uninit doesn't silence another; adds `--audiounit-skip-session-management`. | Upstream stops deactivating the session in `uninit`. |
-| `mpv-sv-avsbuf.patch` | SuperViewer | `--vo=avsbuf`: AVSampleBufferDisplayLayer video output for iOS/tvOS (PiP, background, 10-bit/HDR). New file `video/out/vo_avsbuf.m`, one `vo.c` entry, one meson option and block. | Never (ours). |
+| `mpv-sv-avsbuf.patch` | SuperViewer | `--vo=avsbuf`: AVSampleBufferDisplayLayer video output for iOS/tvOS (PiP, background, 10-bit/HDR). New file `video/out/vo_avsbuf.m`, one `vo.c` entry, one meson option and block. From sv16: Match Content set in reconfig and the start held for the TV's mode switch, Dolby Vision frames ask for Dolby Vision mode, refresh-aligned frame stamps on Apple TV, Dolby Vision frames tagged BT.2020. | Never (ours). |
 | `mpv-fix-missing-objc.patch` | Inherited (fork) | Adds the objc language where `.m` sources are added; 0.41.0 only does it when it detects a macOS SDK. | Upstream adds objc for iOS cross builds. |
 
 ## FFmpeg
@@ -21,6 +21,7 @@ Pinned: mpv 0.41.0, FFmpeg 8.0.3, libplacebo 7.360.1.
 | Patch | Origin | Purpose | Drop when |
 |---|---|---|---|
 | `ffmpeg-fix-dash-base-url-escape.patch` | Inherited (fork) | Escapes BaseURL text before `xmlNodeSetContent()` so `&` in a query isn't cut off. | FFmpeg 9.x (fixed upstream). |
+| `ffmpeg-sv-videotoolbox-dovi-p5.patch` | SuperViewer | Dolby Vision profile 5 on iPhone and Apple TV: VideoToolbox session made for `dvh1` with the stream's dvcC record, and each frame's RPU passed back in after its slices (VLC's approach), so the picture is reshaped to BT.2020 PQ instead of showing green and purple. Only `libavcodec/videotoolbox.c`; macOS and other profiles unchanged. From sv16. | FFmpeg's VideoToolbox hwaccel handles Dolby Vision itself. |
 
 ## Other
 
