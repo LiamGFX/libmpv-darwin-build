@@ -11,6 +11,7 @@ let
   version = import ../../utils/version/default.nix { inherit pkgs; };
   pname = import ../../utils/name/output.nix name;
   oses = import ../../utils/constants/oses.nix;
+  archs = import ../../utils/constants/archs.nix;
   callPackage = pkgs.lib.callPackageWith {
     inherit
       pkgs
@@ -38,6 +39,18 @@ let
       ]
     else
       abort "Os ${os} is not supported";
+
+  # SuperViewer (Dec 6): FFmpeg's public headers next to the xcframeworks
+  # (include/), so app code can call libavfilter directly (HRIR on AVPlayer,
+  # SuperViewer2's sv_avplayer pod); the frameworks carry no headers of their
+  # own (see mk-out-frameworks' TODO). From the device build, arm64 for
+  # universal, as mpv's headers are: the public API is the same in every
+  # slice. The same FFmpeg derivation the libraries come from, so headers
+  # and libraries always match.
+  ffmpeg = callPackage ../mk-pkg-ffmpeg/default.nix {
+    inherit os;
+    arch = if arch == archs.universal then archs.arm64 else arch;
+  };
 in
 
 pkgs.stdenvNoCC.mkDerivation {
@@ -77,6 +90,9 @@ pkgs.stdenvNoCC.mkDerivation {
       echo $XCODEBUILD_CMD
       eval "$XCODEBUILD_CMD"
     done
+
+    mkdir -p ./build/include
+    cp -r ${ffmpeg}/include/. ./build/include/
   '';
   installPhase = ''
     cp -r ./build $out
