@@ -15,6 +15,7 @@ Pinned: mpv 0.42.0, FFmpeg 9.1, libplacebo 7.387.0.
 | `mpv-audiounit-shared-session.patch` | Inherited (fork) | Reference-counts the iOS AVAudioSession so one player's uninit doesn't silence another; adds `--audiounit-skip-session-management`. | Upstream stops deactivating the session in `uninit`. |
 | `mpv-sv-avsbuf.patch` | SuperViewer | `--vo=avsbuf`: AVSampleBufferDisplayLayer video output for iOS/tvOS (PiP, background, 10-bit/HDR). New file `video/out/vo_avsbuf.m`, one `vo.c` entry, one meson option and block. From sv16: Match Content set in reconfig and the start held for the TV's mode switch, Dolby Vision frames ask for Dolby Vision mode, refresh-aligned frame stamps on Apple TV, Dolby Vision frames tagged BT.2020. | Never (ours). |
 | `mpv-fix-missing-objc.patch` | Inherited (fork) | Adds the objc language where `.m` sources are added; 0.41.0 only does it when it detects a macOS SDK. | Upstream adds objc for iOS cross builds. |
+| `mpv-fix-view-metal-layer.patch` | Upstream (mpv f32e7ef, 7f505de) | `View.isOpaque` casts to `CAMetalLayer`, so libmpv builds without Vulkan compile (0.42.0 referenced `MetalLayer`, which only exists with Vulkan), and returns the layer's `isOpaque` uninverted. | mpv 0.42.1 or newer. |
 
 ## FFmpeg
 

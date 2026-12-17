@@ -1,0 +1,21 @@
+mac/view: fix the libmpv build without Vulkan, and the inverted isOpaque
+
+Upstream mpv commits f32e7ef and 7f505de (after 0.42.0): View.isOpaque
+casts to CAMetalLayer instead of MetalLayer, which only exists in builds
+with Vulkan, and returns the layer's isOpaque without the stray '!'.
+
+diff --git a/video/out/mac/view.swift b/video/out/mac/view.swift
+index f8cc625..8ac4271 100644
+--- a/video/out/mac/view.swift
++++ b/video/out/mac/view.swift
+@@ -29,8 +29,8 @@ class View: NSView, CALayerDelegate {
+     override var acceptsFirstResponder: Bool { return true }
+ 
+     override var isOpaque: Bool {
+-        if let metalLayer = layer as? MetalLayer {
+-            return !metalLayer.isOpaque
++        if let metalLayer = layer as? CAMetalLayer {
++            return metalLayer.isOpaque
+         }
+ 
+         return true

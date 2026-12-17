@@ -63,6 +63,8 @@ let
 
     cd $src
     patch -p1 <${../../../patches/mpv-fix-missing-objc.patch}
+    # Upstream fix after 0.42.0: View referenced MetalLayer, missing without Vulkan.
+    patch -p1 <${../../../patches/mpv-fix-view-metal-layer.patch}
     patch -p1 <${../../../patches/mpv-audiounit-shared-session.patch}
     # SuperViewer: PCM tap for the visualizer (see the patch header).
     patch -p1 <${../../../patches/mpv-sv-pcm-tap.patch}
