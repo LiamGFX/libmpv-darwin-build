@@ -4,7 +4,7 @@ Applied in `nix/packages/mk-pkg-*/default.nix`. On an upgrade: change the pins
 in `packages.lock.nix`, run `git apply --check` for each patch below against
 the new source, and re-port only the ones that fail.
 
-Pinned: mpv 0.41.0, FFmpeg 8.0.3, libplacebo 7.360.1.
+Pinned: mpv 0.42.0, FFmpeg 9.1, libplacebo 7.387.0.
 
 ## mpv
 

@@ -40,9 +40,9 @@
     sha256 = "0eb4b4b9420a0f51db142ba3f9c64b333f826532dc0f48c6410ae51f4799b664";
   };
   libplacebo = {
-    version = "7.360.1";
-    url = "https://code.videolan.org/videolan/libplacebo/-/archive/v7.360.1/libplacebo-v7.360.1.tar.gz";
-    sha256 = "14c0a99f4b01557ec9826ce6b1d52f6de21be274ba03fd5aab7307f18766dc39";
+    version = "7.387.0";
+    url = "https://code.videolan.org/videolan/libplacebo/-/archive/v7.387.0/libplacebo-v7.387.0.tar.gz";
+    sha256 = "3bf5d72786682c194387c33d563872f6bfe202a9816f9dde6535a31a9b2e0d74";
   };
   libpng = {
     version = "1.6.40";
