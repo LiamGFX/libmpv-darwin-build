@@ -431,7 +431,7 @@ index 0000000..0f3a176
 +    p->observer = [[AVSBufObserver alloc] initWithVO:vo];
 +    p->osd_cache = mp_draw_sub_alloc(p, vo->global);
 +    p->last_pts = MP_NOPTS_VALUE;
-+    vo_set_queue_params(vo, QUEUE_LEAD_NS, 1);
++    vo_set_queue_params(vo, QUEUE_LEAD_NS, 1, 2); // 2 frame refs (current + queued), mpv 0.42 default
 +
 +    // Offer a VideoToolbox device so the decoder hands us CVPixelBuffers
 +    // directly (like vo_mediacodec_embed does for MediaCodec). Without it
