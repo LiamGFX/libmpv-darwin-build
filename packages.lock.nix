@@ -5,9 +5,9 @@
     sha256 = "a4003623cdc0109dec3aac8435520aa3fb12c4d69454fa227f2658cdb6dab5fa";
   };
   ffmpeg = {
-    version = "8.0.3";
-    url = "https://ffmpeg.org/releases/ffmpeg-8.0.3.tar.xz";
-    sha256 = "6136812ea6d4e68bdba27e33c2a94382711cdf4f8602ffef056ff792bd6f9818";
+    version = "9.1";
+    url = "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz";
+    sha256 = "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433";
   };
   fftools-ffi = {
     version = "9b0d4da0";
@@ -80,9 +80,9 @@
     sha256 = "a420fcf7103e54e775c383e3751729b8fb2dcd087f6165befd13f28315f754f5";
   };
   mpv = {
-    version = "0.41.0";
-    url = "https://github.com/mpv-player/mpv/archive/refs/tags/v0.41.0.tar.gz";
-    sha256 = "ee21092a5ee427353392360929dc64645c54479aefdb5babc5cfbb5fad626209";
+    version = "0.42.0";
+    url = "https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz";
+    sha256 = "bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd";
   };
   uchardet = {
     version = "0.0.8";

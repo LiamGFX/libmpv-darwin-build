@@ -20,7 +20,6 @@ Pinned: mpv 0.41.0, FFmpeg 8.0.3, libplacebo 7.360.1.
 
 | Patch | Origin | Purpose | Drop when |
 |---|---|---|---|
-| `ffmpeg-fix-dash-base-url-escape.patch` | Inherited (fork) | Escapes BaseURL text before `xmlNodeSetContent()` so `&` in a query isn't cut off. | FFmpeg 9.x (fixed upstream). |
 | `ffmpeg-sv-videotoolbox-dovi-p5.patch` | SuperViewer | Dolby Vision profile 5 on iPhone and Apple TV: VideoToolbox session made for `dvh1` with the stream's dvcC record, and each frame's RPU passed back in after its slices (VLC's approach), so the picture is reshaped to BT.2020 PQ instead of showing green and purple. Only `libavcodec/videotoolbox.c`; macOS and other profiles unchanged. From sv16. | FFmpeg's VideoToolbox hwaccel handles Dolby Vision itself. |
 
 ## Other
@@ -35,3 +34,8 @@ Pinned: mpv 0.41.0, FFmpeg 8.0.3, libplacebo 7.360.1.
 - `ffmpeg-fix-vp9-hwaccel.patch`: upstream has VP9 VideoToolbox with `vp9_superframe_split`; the rest only worked around an Intel-Mac hang.
 - `ffmpeg-fix-ios-hdr-texture.patch`: forced 10-bit video to 8-bit BGRA for OpenGL ES; dropped so 10-bit/HDR frames reach the AVSampleBufferDisplayLayer video output.
 - `mpv-remove-libass.patch`: only for the audio-only variant, which is no longer built.
+
+
+## Removed with the mpv 0.42.0 / FFmpeg 9.1 move (Dec 2026)
+
+- `ffmpeg-fix-dash-base-url-escape.patch`: FFmpeg 9.1 escapes the BaseURL text itself.

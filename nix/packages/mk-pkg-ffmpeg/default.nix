@@ -43,8 +43,8 @@ let
 
     cd $src
     # vp9-hwaccel, hls-mp4-seek and ios-hdr-texture were dropped with the
-    # move to FFmpeg 8.0.3; see patches/README.md.
-    patch -p1 <${../../../patches/ffmpeg-fix-dash-base-url-escape.patch}
+    # move to FFmpeg 8.0.3, and fix-dash-base-url-escape with the move to
+    # FFmpeg 9.1 (fixed upstream); see patches/README.md.
     # Dolby Vision profile 5 through VideoToolbox's Dolby Vision decoder.
     patch -p1 <${../../../patches/ffmpeg-sv-videotoolbox-dovi-p5.patch}
     cd -
